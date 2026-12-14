@@ -1,3 +1,5 @@
+import json
+from fastapi.responses import StreamingResponse
 from fastapi import FastAPI,HTTPException
 from pydantic import BaseModel,Field
 from agent import agent
@@ -32,3 +34,19 @@ async def chat(req: ChatRequest):
     except Exception as e:
         #万一阿里云接口超时或断网，别让程序直接吐乱码崩溃，转成标准的500错误
         raise HTTPException(status_code=500,detail=f"Agent处理异常：{str(e)}")
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest):
+    history = SESSION.get(req.session_id,[])
+    async def event_generator():
+        try:
+            async with agent.run_stream(req.message,message_history=history) as result:
+                async for chunk in result.stream_text(delta=True):
+                    payload = json.dumps({"content":chunk},ensure_ascii=False)
+                    yield f"data: {payload}\n\n"
+
+                SESSION[req.session_id] = result.all_messages()
+            yield"data: [DONE]\n\n"
+        except Exception as e:
+            err_payload = json.dumps({"error": str(e)},ensure_ascii=False)
+            yield f"data: {err_payload}\n\n"
+    return StreamingResponse(event_generator(),media_type="text/event-stream")
