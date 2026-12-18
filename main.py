@@ -3,9 +3,16 @@ from fastapi.responses import StreamingResponse
 from fastapi import FastAPI,HTTPException
 from pydantic import BaseModel,Field
 from agent import agent
+from db import init_db
+from contextlib import asynccontextmanager
 
 #1.创建一个 FastAPI 后端服务实例
-app = FastAPI(title="电商订单客服 Agent API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    yield
+
+app = FastAPI(title="电商订单客服 Agent API",lifespan=lifespan)
 
 SESSION: dict[str,list]={}
 

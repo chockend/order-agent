@@ -14,11 +14,14 @@ cart = ["I01", "I03", "I99", "I01"]
 # 2. 再遍历 cart，如果编号在 price_map 里，就把对应价格累加到 total（不在的比如 "I99" 直接跳过）
 # 3. 返回 total
 def calc_cart_total(catalog, cart_ids):
-    i_bill = {}
     price_map = {}
     for ic in catalog:
         price_map[ic["item_id"]] = ic["price"]
+        total = 0
         for ci in cart_ids:
+            if ci in price_map:
+                total += price_map[ci]
+    return total
 
 
 

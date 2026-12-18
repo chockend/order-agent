@@ -1,8 +1,13 @@
 import asyncio
 import aiosqlite
+import os
+from pathlib import Path
+
+DB_PATH = os.getenv("DB_PATH","orders.db")
+Path(DB_PATH).parent.mkdir(parents=True,exist_ok=True)
 
 async def init_db():
-    async with aiosqlite.connect("orders.db")as db:
+    async with aiosqlite.connect(DB_PATH)as db:
         await db.execute('''
         CREATE TABLE IF NOT EXISTS orders(
         order_id TEXT PRIMARY KEY,
@@ -33,14 +38,14 @@ async def init_db():
         await db.commit()
 
 async def get_order_by_id(order_id:str) -> dict | None:
-    async with aiosqlite.connect("orders.db") as db:
+    async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM orders WHERE order_id=?",(order_id,))as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
 
 async def get_orders_by_status(status: str) -> list[dict]:
-    async with aiosqlite.connect("orders.db") as db:
+    async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM orders WHERE status=?",(status,))as cursor:
             rows = await cursor.fetchall()
@@ -48,7 +53,7 @@ async def get_orders_by_status(status: str) -> list[dict]:
 
 
 async def update_order_status(order_id: str, new_status: str) ->bool:
-    async with aiosqlite.connect("orders.db") as db:
+    async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
             "UPDATE orders SET status = ? WHERE order_id=?",
             (new_status,order_id)
