@@ -8,8 +8,15 @@ services:
       - .env
     environment:
       - DB_PATH=/app/data/orders.db
+      - REDIS_URL=redis://redis:6379/0
     volumes:
       - ./data:/app/data
+    depends_on:
+      - redis
     restart: unless-stopped
 
+  redis:
+    image: redis:7-alpine
+    container_name: order-agent-redis
+    restart: unless-stopped
   
