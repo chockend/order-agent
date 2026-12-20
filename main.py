@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import os
 import redis.asyncio as redis
 from pydantic_ai import ModelMessagesTypeAdapter
+from redis.exceptions import RedisError
 
 
 #1.创建一个 FastAPI 后端服务实例
@@ -15,9 +16,17 @@ from pydantic_ai import ModelMessagesTypeAdapter
 async def lifespan(app: FastAPI):
     await init_db()
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    app.state.redis = redis.from_url(redis_url, decode_responses=True)
-    await app.state.redis.ping()
-    print("Redis 连接成功！", flush=True)
+    app.state.redis = redis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2
+    )
+    try:
+        await app.state.redis.ping()
+        print("Redis 连接成功！", flush=True)
+    except RedisError as e:
+        print(f"警告: Redis 启动连接失败，已降级为无状态模式：{e}",flush=True)
     yield
     await app.state.redis.aclose()
 
@@ -37,16 +46,22 @@ class ChatResponse(BaseModel):
 
 async def get_history(session_id: str) ->list:
     key = f"chat:session_id:{session_id}"
-    raw_data = await app.state.redis.get(key)
-    if raw_data is None:
-        return []
-    else:
-        return ModelMessagesTypeAdapter.validate_json(raw_data)
+    try:
+        raw_data = await app.state.redis.get(key)
+        if raw_data is None:
+            return []
+        else:
+            return ModelMessagesTypeAdapter.validate_json(raw_data)
+    except RedisError as e:
+        print(f"读取会话历史失败，已降级为单论模式：{e}",flush=True)
 
 async def save_history(session_id: str,messages: list) ->None:
     key = f"chat:session_id:{session_id}"
-    data = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
-    await app.state.redis.set(key,data,ex=SESSION_TTL)
+    try:
+        data = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+        await app.state.redis.set(key,data,ex=SESSION_TTL)
+    except RedisError as e:
+        print(f"存储会话失败，已跳过写入: {e}",flush=True,)
 
 @app.post("/chat",response_model=ChatResponse)
 async def chat(req: ChatRequest):
