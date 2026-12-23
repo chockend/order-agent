@@ -3,7 +3,6 @@ from fastapi.responses import StreamingResponse
 from fastapi import FastAPI,HTTPException
 from pydantic import BaseModel,Field
 from agent import agent
-from db import init_db
 from contextlib import asynccontextmanager
 import os
 import redis.asyncio as redis
@@ -14,7 +13,6 @@ from redis.exceptions import RedisError
 #1.创建一个 FastAPI 后端服务实例
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await init_db()
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     app.state.redis = redis.from_url(
         redis_url,
@@ -53,7 +51,8 @@ async def get_history(session_id: str) ->list:
         else:
             return ModelMessagesTypeAdapter.validate_json(raw_data)
     except RedisError as e:
-        print(f"读取会话历史失败，已降级为单论模式：{e}",flush=True)
+        print(f"读取会话历史失败，已降级为单轮模式：{e}",flush=True)
+        return []
 
 async def save_history(session_id: str,messages: list) ->None:
     key = f"chat:session_id:{session_id}"

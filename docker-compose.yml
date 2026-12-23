@@ -7,16 +7,23 @@ services:
     env_file:
       - .env
     environment:
-      - DB_PATH=/app/data/orders.db
       - REDIS_URL=redis://redis:6379/0
-    volumes:
-      - ./data:/app/data
+      - MCP_SERVER_URL=http://order-mcp:8001/mcp
     depends_on:
       - redis
+      - order-mcp
     restart: unless-stopped
-
+  order-mcp:
+    build: .
+    command: ["python","mcp_server.py"]
+    ports:
+      - "8001:8001"
+    environment:
+      - DB_PATH=/app/data/orders.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
   redis:
     image: redis:7-alpine
     container_name: order-agent-redis
     restart: unless-stopped
-  
