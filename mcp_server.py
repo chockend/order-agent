@@ -2,7 +2,24 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from mcp.server import MCPServer
 from db import init_db,get_order_by_id,get_orders_by_status,update_order_status
+from pathlib import Path
+from rag import load_and_chunk_policies, build_or_load_index, search_policy
+import sys
 
+
+BASE_DIR = Path(__file__).resolve().parent
+POLICY_MD = BASE_DIR / "knowledge" / "policies.md"
+INDEX_JSON = BASE_DIR / "data" / "policy_index.json"
+
+_policy_index = None
+
+
+def get_policy_index():
+    global _policy_index
+    if _policy_index is None:
+        chunks = load_and_chunk_policies(POLICY_MD)
+        _policy_index = build_or_load_index(chunks,str(INDEX_JSON))
+    return _policy_index
 
 @asynccontextmanager
 async def app_lifespan(server: MCPServer):
@@ -12,6 +29,26 @@ async def app_lifespan(server: MCPServer):
 mcp = MCPServer("OrderPilot-MCP",lifespan=app_lifespan)
 
 @mcp.tool()
+def search_after_sales_policy(query: str) -> str:
+    """
+    查询商城售后政策手册。当用户询问退换货、七天无理由、拆封规则、显示器坏点、运费谁出、
+    质保或人工客服时间调用
+    """
+    index = get_policy_index()
+    hits = search_policy(query,index,top_k=3)
+    if not hits:
+        return "未检索到相关售后政策，建议转人工客服确认。"
+    lines = []
+    for item in hits:
+        policy_id = item["id"]
+        title = item["title"]
+        content = item["content"]
+        line = f"{policy_id} | {title}\n{content}"
+        lines.append(line)
+
+    return "\n\n".join(lines)
+
+@mcp.tool()
 async def query_order(order_id: str) -> dict | str:
     """根据订单号查询单个订单的详细信息（商品名、金额、状态、下单时间）。
 
@@ -19,7 +56,7 @@ async def query_order(order_id: str) -> dict | str:
         order_id: 订单号，例如 ORD-1001
     """
     order_id = order_id.strip().upper()
-    print(f"🔧[工具触发] query_order,收到参数：{order_id}",flush=True)
+    print(f"🔧[工具触发] query_order,收到参数：{order_id}",flush=True,file=sys.stderr)
     order = await get_order_by_id(order_id)
     if order is None:
         return f"未找到订单号为{order_id}的记录"
@@ -48,7 +85,7 @@ async def list_order_by_status(status: Literal["pending", "paid", "delivered", "
     if status not in VALID_STATUSES:
         return f"查询失败：不支持的状态 '{status}',合法状态仅有：{','.join(sorted(VALID_STATUSES))}"
 
-    print(f"🔧[工具触发] list,收到参数:{status}",flush=True)
+    print(f"🔧[工具触发] list,收到参数:{status}",flush=True,file=sys.stderr)
     orders = await get_orders_by_status(status)
     if not orders:
         return f"未找到状态为{status}的记录"
@@ -63,7 +100,7 @@ async def cancel_order(order_id: str) -> str:
         order_id: 订单号，例如：ORD-1004
     """
     order_id = order_id.strip().upper()
-    print(f"🔧[工具触发]cancel_order,收到参数:{order_id}",flush=True)
+    print(f"🔧[工具触发]cancel_order,收到参数:{order_id}",flush=True,file=sys.stderr)
 
     # 安检门 1:先查库，单号不存在直接拦掉
     order = await get_order_by_id(order_id)

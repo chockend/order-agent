@@ -18,10 +18,13 @@ services:
     command: ["python","mcp_server.py"]
     ports:
       - "8001:8001"
+    env_file:
+      - .env
     environment:
       - DB_PATH=/app/data/orders.db
     volumes:
       - ./data:/app/data
+      - ./knowledge:/app/knowledge:ro
     restart: unless-stopped
   redis:
     image: redis:7-alpine
