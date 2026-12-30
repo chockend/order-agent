@@ -117,6 +117,10 @@ async def cancel_order(order_id: str) -> str:
     if status in ("shipped", "delivered"):
         return f"订单已发货或签收，请联系人工客服进行退款"
 
+    # 白名单兜底：只放行 pending 或 paid，拦住任何未知/异常状态
+    if status not in ("pending", "paid"):
+        return f"取消失败：订单 {order_id} 当前状态为 {status}，不支持取消，请联系人工客服。"
+
     # 安检门 4：走到这里说明是 pending 或 paid,调用 update_order_status 改成 "cancelled"
     success = await update_order_status(order_id, "cancelled")
     if success:
