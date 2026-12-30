@@ -1,15 +1,16 @@
 # OrderPilot (`order-agent`) —— 异步电商订单智能客服后端
 
-基于 **FastAPI + PydanticAI + MCP (Model Context Protocol) + 混合检索 RAG + Redis + Docker Compose** 构建的异步 AI Agent 后端服务，面向电商订单查询、状态筛选、受控取消与售后政策问答场景，支持工具层跨进程解耦、SSE 流式对话、Redis 多轮会话持久化、三容器一键编排及 15 题自动化 Evals 回归评测。
+基于 **FastAPI + PydanticAI + MCP (Model Context Protocol) + 混合检索 RAG + Redis + Docker Compose** 构建的异步 AI Agent 后端服务，面向电商订单查询、状态筛选、受控取消与售后政策问答场景，支持工具层跨进程解耦、SSE 流式对话、Redis 多轮会话持久化、三容器一键编排，以及 **12 个 `pytest` 单元测试 + 15 题自动化 Evals 回归评测**。
 
 ## 核心特性
 
 - **MCP 工具层跨进程解耦与隔离挂载**：将订单业务工具与政策检索工具拆分为独立服务 `order-mcp`（基于 `mcp.server.MCPServer`，服务名 `OrderPilot-MCP`），与 FastAPI 主服务 `order-agent` 通过 **Streamable HTTP**（`8001` 端口）通信；`order-agent` 不再直接引用 `db.py` 或挂载 `./data`，避免多容器并发读写 SQLite 引发锁库；`order-mcp` 仅挂载 `./data` 独管数据库与索引缓存，并将 `./knowledge` 以只读方式（`:ro`）挂载，通过 `env_file` 注入向量化所需的 API 密钥且不接入 Redis。
 - **手写混合检索 RAG 管线（`rag.py`）**：零框架手写售后政策检索模块，对 `knowledge/policies.md` 进行结构化切块并缓存本地 JSON 向量索引（`./data/policy_index.json`）；在 MCP 服务端采用模块级懒加载单例 `get_policy_index()` 初始化，避免重复读盘与重复调用向量接口；融合关键词检索与 `text-embedding-v3` 向量语义检索（余弦相似度），经 **RRF（倒数排名融合）** 返回 Top-3 相关条款；工具返回前剥离 1024 维 `embedding` 字段，仅拼接条款文本以节省上下文 Token。
-- **双层安全约束与参数校验**：利用 Pydantic `BaseModel` 校验请求/响应结构，结合精简后的模块化 `SYSTEM_PROMPT` 与 `model_settings={"temperature": 0}` 降低模型随机波动，约束大模型“先调工具再给结论”、禁止无依据编造时间与政策编号、取消操作强制走工具校验、有前提条件的规则咨询优先查手册（软约束），并在 `cancel_order` 服务端工具内硬编码四道状态校验与异常兜底（硬约束），降低提示词诱导或模型幻觉导致的越权改库风险。
+- **双层安全约束与参数校验**：利用 Pydantic `BaseModel` 校验请求/响应结构，结合精简后的模块化 `SYSTEM_PROMPT` 与 `model_settings={"temperature": 0}` 降低模型随机波动，约束大模型“先调工具再给结论”、禁止无依据编造时间与政策编号、取消操作强制走工具校验、有前提条件的规则咨询优先查手册（软约束）；同时在 `cancel_order` 服务端工具内硬编码四道状态校验与白名单机制（`status not in ("pending", "paid")`）及异常兜底（硬约束），降低提示词诱导或模型幻觉导致的越权改库风险。
 - **核心链路异步化与 SSE 流式输出**：使用 `aiosqlite` 与 `redis.asyncio` 替代同步数据库与缓存读写，避免阻塞 FastAPI 事件循环（注：`rag.py` 政策检索工具目前为同步实现）；同时提供同步接口 `/chat` 与基于 `StreamingResponse`（`text/event-stream`）的流式接口 `/chat/stream`。
 - **Redis 多轮会话持久化与降级**：采用官方异步驱动 `redis.asyncio` 剥离进程内存状态，通过 `ModelMessagesTypeAdapter` 完成 Agent 消息对象的 JSON 双向序列化；使用命名空间 Key（`chat:session_id:{session_id}`）并配置 **30 分钟滑动 TTL（`1800` 秒）** 过期机制，解决服务重启“失忆”与僵尸会话内存堆积问题；Redis 连接或读写异常时自动降级为无状态/单轮模式，不阻塞主流程。
 - **Docker 多容器编排与生命周期管理**：`order-agent` 与 `order-mcp` 复用同一份 `Dockerfile` 构建镜像，通过 `docker-compose.yml` 中的 `command` 切换启动入口，配合 `redis:7-alpine` 组成三容器网络（隐藏 Redis 宿主机端口）；`order-mcp` 通过 `lifespan` 启动时幂等建表并写入模拟数据，`order-agent` 通过 `lifespan` 检查 Redis 连通性并在退出时优雅关闭连接。
+- **TDD 单元测试（`tests/`）**：编写 12 个 `pytest` 单元测试用例，覆盖 `rrf_fuse` 混合检索融合算法（5 个用例）与 `cancel_order` 状态拦截校验（7 个用例），通过 `AsyncMock` 与 `monkeypatch` 隔离真实数据库；在 TDD 过程中捕获并修复了原黑名单逻辑放行异常状态（如 `refunding`）的漏洞，补全白名单校验后全部通过。
 - **自动化 Evals 回归评测（`evals/`）**：内置 15 题核心回归用例集，覆盖订单状态边界、售后政策 RAG、防幻觉拒答与复合陷阱四类场景，按运行时间戳与用例 ID 隔离会话、记录单题耗时并绕过本地系统代理（`trust_env=False`），已记录完整 Prompt 调优与 bug 排查迭代过程，回归通过率从基线 `10/15`（`66.7%`）提升至 `15/15`（`100.0%`，平均耗时 `5.75s`）。
 
 ## 系统架构
@@ -34,7 +35,7 @@ Client (curl / Swagger / Web)
 │  会话历史缓存     │  │  - lifespan: 自动幂等建表             │
 │  滑动 TTL=1800s  │  │  - query_order                       │
 │  (无宿主机端口)   │  │  - list_order_by_status              │
-└──────────────────┘  │  - cancel_order (四道硬校验)          │
+└──────────────────┘  │  - cancel_order (四道硬校验+白名单)    │
                       │  - search_after_sales_policy (RAG)   │
                       └──────┬──────────────┬───────────┬────┘
                              │              │           │
@@ -52,7 +53,7 @@ Client (curl / Swagger / Web)
   1. 查库确认订单存在，不存在直接拒绝；
   2. 已是 `cancelled` 状态时拦截，避免重复修改；
   3. `shipped`（已发货）或 `delivered`（已签收）状态硬拦截，提示联系人工客服退款；
-  4. 仅允许 `pending` 或 `paid` 订单更新为 `cancelled`，并在成功返回中明确携带订单号与商品名。
+  4. **白名单校验（`status not in ("pending", "paid")`）**：拦截 `refunding` 等未知/异常状态，仅允许 `pending` 或 `paid` 订单更新为 `cancelled`，并在成功返回中明确携带订单号与商品名。
 - **`search_after_sales_policy(query)`**：输入判空后调用模块级懒加载单例 `get_policy_index()` 获取政策索引，执行关键词 + 向量混合检索与 RRF 融合排序，剥离 1024 维 `embedding` 字段后将 Top-3 相关条款用 `\n\n` 拼接返回。
 
 ## 技术栈
@@ -66,6 +67,7 @@ Client (curl / Swagger / Web)
 | 检索增强（RAG） | 手写混合检索（关键词 + `text-embedding-v3` 向量检索 / 余弦相似度 / RRF 融合 + 本地 JSON 缓存） |
 | 业务数据库 | SQLite + `aiosqlite 0.22.1`（异步驱动） |
 | 会话存储 | Redis `7-alpine` + `redis.asyncio` |
+| 单元测试 | `pytest` + `pytest-asyncio`（开发环境，`AsyncMock` / `monkeypatch` 隔离数据库） |
 | 自动化评测 | `evals/run_eval.py` + `httpx`（15 题核心回归集，支持 `trust_env=False` 直连本地） |
 | 部署编排 | Docker + Docker Compose |
 
@@ -73,20 +75,23 @@ Client (curl / Swagger / Web)
 
 ```text
 order-agent/
-├── agent.py             # PydanticAI Agent 初始化、模块化 SYSTEM_PROMPT 与 MCPToolset 接入
-├── mcp_server.py        # 独立 MCP Server（OrderPilot-MCP），托管 4 个工具与建表生命周期
-├── rag.py               # 手写混合检索 RAG 模块（切块、向量化、本地索引缓存、RRF 融合）
-├── db.py                # aiosqlite 异步建表（幂等、10 条测试订单）与 CRUD 封装
-├── main.py              # FastAPI 路由（/chat、/chat/stream）、Redis 会话读写与降级
+├── agent.py                 # PydanticAI Agent 初始化、模块化 SYSTEM_PROMPT 与 MCPToolset 接入
+├── mcp_server.py            # 独立 MCP Server（OrderPilot-MCP），托管 4 个工具与建表生命周期
+├── rag.py                   # 手写混合检索 RAG 模块（切块、向量化、本地索引缓存、RRF 融合）
+├── db.py                    # aiosqlite 异步建表（幂等、10 条测试订单）与 CRUD 封装
+├── main.py                  # FastAPI 路由（/chat、/chat/stream）、Redis 会话读写与降级
 ├── knowledge/
-│   └── policies.md      # 售后政策知识库手册（容器内以 :ro 只读方式挂载）
+│   └── policies.md          # 售后政策知识库手册（容器内以 :ro 只读方式挂载）
+├── tests/
+│   ├── test_rrf.py          # rrf_fuse 混合检索排序融合单元测试（5 个用例）
+│   └── test_cancel_order.py # cancel_order 四道拦截与白名单校验异步单测（7 个用例）
 ├── evals/
-│   ├── cases.json       # 15 道自动化评测回归用例（四类场景）
-│   └── run_eval.py      # Evals 评测脚本（会话隔离、耗时统计、关键词断言）
-├── Dockerfile           # 镜像构建文件（order-agent 与 order-mcp 复用同一镜像）
-├── docker-compose.yml   # 三容器编排（order-agent / order-mcp / redis）
-├── requirements.txt     # Python 依赖清单
-├── .gitignore           # 忽略 .env、.venv、/data、*.db 等本地与敏感文件
+│   ├── cases.json           # 15 道自动化评测回归用例（四类场景）
+│   └── run_eval.py          # Evals 评测脚本（会话隔离、耗时统计、关键词断言）
+├── Dockerfile               # 镜像构建文件（order-agent 与 order-mcp 复用同一镜像）
+├── docker-compose.yml       # 三容器编排（order-agent / order-mcp / redis）
+├── requirements.txt         # Python 生产依赖清单
+├── .gitignore               # 忽略 .env、.venv、/data、*.db 等本地与敏感文件
 └── README.md
 ```
 
@@ -216,6 +221,22 @@ curl -X POST [http://127.0.0.1:8000/chat](http://127.0.0.1:8000/chat) \
 
 同样可测试口语化问题（如 `"屏幕上有黑点，寄回去邮费谁掏？"`）与无关闲聊（如 `"今天天气咋样？"`）。查看 `docker compose logs --tail 20 order-mcp`，若已存在 `./data/policy_index.json` 缓存，单次提问一般只会产生 1 次 `embeddings` 接口 `200 OK` 请求。
 
+## 单元测试（`pytest`）
+
+项目在 `tests/` 目录下内置 12 个本地隔离单元测试，验证核心检索与写操作拦截逻辑：
+
+- **`tests/test_rrf.py`（5 个用例）**：验证 `rrf_fuse` 双路排序融合、结果截断与去重逻辑。
+- **`tests/test_cancel_order.py`（7 个用例）**：使用 `AsyncMock` 与 `monkeypatch` 隔离真实 SQLite 数据库，完整覆盖四道拦截与正常取消分支；开发时通过 TDD 复现并修复了黑名单逻辑放行异常状态（如 `refunding`）的漏洞，补全白名单校验（`if status not in ("pending", "paid"):`）后全部通过。
+
+### 运行方式
+
+`pytest` 与 `pytest-asyncio` 仅用于开发测试，未写入生产环境 `requirements.txt`：
+
+```bash
+pip install pytest pytest-asyncio
+python -m pytest tests/ -v
+```
+
 ## 自动化评测（Evals）
 
 项目内置 `evals/run_eval.py` 与 `evals/cases.json`（15 道核心回归用例），覆盖四类场景：
@@ -248,4 +269,10 @@ python evals/run_eval.py
 
 ### 已知局限
 
-- 当前为 **15 题核心回归集**的关键词断言，主要承担低成本底线冒烟测试；结果不等同于线上全量准确率，且纯关键词匹配对
+- 当前为 **15 题核心回归集**的关键词断言，主要承担低成本底线冒烟测试；结果不等同于线上全量准确率，且纯关键词匹配对同义表达和否定句较敏感，也难以自动检测语义级的编号张冠李戴。
+
+## 后续计划
+
+- 引入 **工具调用轨迹断言** 与 **LLM-as-a-Judge** 语义评分，弥补纯关键词断言对同义词误杀及语义级编号错配的盲区
+- 补充 MCP 服务鉴权、结构化请求日志与链路耗时追踪
+- 开展基础并发压测并视需要补充前端联调与在线演示部署
