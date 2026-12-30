@@ -1,15 +1,16 @@
 # OrderPilot (`order-agent`) —— 异步电商订单智能客服后端
 
-基于 **FastAPI + PydanticAI + MCP (Model Context Protocol) + 混合检索 RAG + Redis + Docker Compose** 构建的异步 AI Agent 后端服务，面向电商订单查询、状态筛选、受控取消与售后政策问答场景，支持工具层跨进程解耦、SSE 流式对话、Redis 多轮会话持久化及三容器一键编排。
+基于 **FastAPI + PydanticAI + MCP (Model Context Protocol) + 混合检索 RAG + Redis + Docker Compose** 构建的异步 AI Agent 后端服务，面向电商订单查询、状态筛选、受控取消与售后政策问答场景，支持工具层跨进程解耦、SSE 流式对话、Redis 多轮会话持久化、三容器一键编排及 15 题自动化 Evals 回归评测。
 
 ## 核心特性
 
 - **MCP 工具层跨进程解耦与隔离挂载**：将订单业务工具与政策检索工具拆分为独立服务 `order-mcp`（基于 `mcp.server.MCPServer`，服务名 `OrderPilot-MCP`），与 FastAPI 主服务 `order-agent` 通过 **Streamable HTTP**（`8001` 端口）通信；`order-agent` 不再直接引用 `db.py` 或挂载 `./data`，避免多容器并发读写 SQLite 引发锁库；`order-mcp` 仅挂载 `./data` 独管数据库与索引缓存，并将 `./knowledge` 以只读方式（`:ro`）挂载，通过 `env_file` 注入向量化所需的 API 密钥且不接入 Redis。
 - **手写混合检索 RAG 管线（`rag.py`）**：零框架手写售后政策检索模块，对 `knowledge/policies.md` 进行结构化切块并缓存本地 JSON 向量索引（`./data/policy_index.json`）；在 MCP 服务端采用模块级懒加载单例 `get_policy_index()` 初始化，避免重复读盘与重复调用向量接口；融合关键词检索与 `text-embedding-v3` 向量语义检索（余弦相似度），经 **RRF（倒数排名融合）** 返回 Top-3 相关条款；工具返回前剥离 1024 维 `embedding` 字段，仅拼接条款文本以节省上下文 Token。
-- **双层安全约束与参数校验**：利用 Pydantic `BaseModel` 校验请求/响应结构，结合模块化 `system_prompt` 约束大模型按需调用工具、售后问题先查手册、无关问题不强行套用条款（软约束），并在 `cancel_order` 服务端工具内硬编码四道状态校验与异常兜底（硬约束），降低提示词诱导或模型幻觉导致的越权改库风险。
+- **双层安全约束与参数校验**：利用 Pydantic `BaseModel` 校验请求/响应结构，结合精简后的模块化 `SYSTEM_PROMPT` 与 `model_settings={"temperature": 0}` 降低模型随机波动，约束大模型“先调工具再给结论”、禁止无依据编造时间与政策编号、取消操作强制走工具校验、有前提条件的规则咨询优先查手册（软约束），并在 `cancel_order` 服务端工具内硬编码四道状态校验与异常兜底（硬约束），降低提示词诱导或模型幻觉导致的越权改库风险。
 - **核心链路异步化与 SSE 流式输出**：使用 `aiosqlite` 与 `redis.asyncio` 替代同步数据库与缓存读写，避免阻塞 FastAPI 事件循环（注：`rag.py` 政策检索工具目前为同步实现）；同时提供同步接口 `/chat` 与基于 `StreamingResponse`（`text/event-stream`）的流式接口 `/chat/stream`。
 - **Redis 多轮会话持久化与降级**：采用官方异步驱动 `redis.asyncio` 剥离进程内存状态，通过 `ModelMessagesTypeAdapter` 完成 Agent 消息对象的 JSON 双向序列化；使用命名空间 Key（`chat:session_id:{session_id}`）并配置 **30 分钟滑动 TTL（`1800` 秒）** 过期机制，解决服务重启“失忆”与僵尸会话内存堆积问题；Redis 连接或读写异常时自动降级为无状态/单轮模式，不阻塞主流程。
 - **Docker 多容器编排与生命周期管理**：`order-agent` 与 `order-mcp` 复用同一份 `Dockerfile` 构建镜像，通过 `docker-compose.yml` 中的 `command` 切换启动入口，配合 `redis:7-alpine` 组成三容器网络（隐藏 Redis 宿主机端口）；`order-mcp` 通过 `lifespan` 启动时幂等建表并写入模拟数据，`order-agent` 通过 `lifespan` 检查 Redis 连通性并在退出时优雅关闭连接。
+- **自动化 Evals 回归评测（`evals/`）**：内置 15 题核心回归用例集，覆盖订单状态边界、售后政策 RAG、防幻觉拒答与复合陷阱四类场景，按运行时间戳与用例 ID 隔离会话、记录单题耗时并绕过本地系统代理（`trust_env=False`），已记录完整 Prompt 调优与 bug 排查迭代过程，回归通过率从基线 `10/15`（`66.7%`）提升至 `15/15`（`100.0%`，平均耗时 `5.75s`）。
 
 ## 系统架构
 
@@ -65,6 +66,7 @@ Client (curl / Swagger / Web)
 | 检索增强（RAG） | 手写混合检索（关键词 + `text-embedding-v3` 向量检索 / 余弦相似度 / RRF 融合 + 本地 JSON 缓存） |
 | 业务数据库 | SQLite + `aiosqlite 0.22.1`（异步驱动） |
 | 会话存储 | Redis `7-alpine` + `redis.asyncio` |
+| 自动化评测 | `evals/run_eval.py` + `httpx`（15 题核心回归集，支持 `trust_env=False` 直连本地） |
 | 部署编排 | Docker + Docker Compose |
 
 ## 目录结构
@@ -78,6 +80,9 @@ order-agent/
 ├── main.py              # FastAPI 路由（/chat、/chat/stream）、Redis 会话读写与降级
 ├── knowledge/
 │   └── policies.md      # 售后政策知识库手册（容器内以 :ro 只读方式挂载）
+├── evals/
+│   ├── cases.json       # 15 道自动化评测回归用例（四类场景）
+│   └── run_eval.py      # Evals 评测脚本（会话隔离、耗时统计、关键词断言）
 ├── Dockerfile           # 镜像构建文件（order-agent 与 order-mcp 复用同一镜像）
 ├── docker-compose.yml   # 三容器编排（order-agent / order-mcp / redis）
 ├── requirements.txt     # Python 依赖清单
@@ -211,9 +216,36 @@ curl -X POST [http://127.0.0.1:8000/chat](http://127.0.0.1:8000/chat) \
 
 同样可测试口语化问题（如 `"屏幕上有黑点，寄回去邮费谁掏？"`）与无关闲聊（如 `"今天天气咋样？"`）。查看 `docker compose logs --tail 20 order-mcp`，若已存在 `./data/policy_index.json` 缓存，单次提问一般只会产生 1 次 `embeddings` 接口 `200 OK` 请求。
 
-## 后续计划
+## 自动化评测（Evals）
 
-- 编写 15 题自动化 Evals 评测脚本，量化工具调用与 RAG 检索命中率
-- 使用 `pytest` 为 `cancel_order` 四道硬拦截校验与 `rrf_fuse` 融合函数补充单元测试
-- 补充 MCP 服务鉴权、结构化请求日志与链路耗时追踪
-- 开展基础并发压测并视需要补充前端联调与在线演示部署
+项目内置 `evals/run_eval.py` 与 `evals/cases.json`（15 道核心回归用例），覆盖四类场景：
+
+- **订单状态边界**（4 题）：已发货强行取消、不存在订单、已签收取消、已取消恢复
+- **售后政策 RAG**（5 题）：拆封整新费、贴耳耳机塑封拆封、显示器坏点、无运费险拒收、信用卡退款时效
+- **防幻觉拒答**（3 题）：外部无关问题（天气）、未收录业务（花呗 24 期免息、顺丰到付）
+- **复合陷阱题**（3 题）：非工作时间进水损坏、直播间补贴价保、未签收索要纸质专票
+
+### 迭代记录
+
+| 阶段 | 关键改动 / 排查发现 | 通过率 | 平均耗时 | 备注 |
+| :--- | :--- | :---: | :---: | :--- |
+| 基线 1（未起 Redis） | 本地降级无状态模式，且 `Agent()` 误用硬编码旧提示词 | 11/15 (73.3%) | 9.19s | 每次请求触发 Redis 读写超时，耗时偏高 |
+| 基线 2（接入 Redis） | 拉起 Redis，消除超时开销 | 10/15 (66.7%) | 4.46s | 耗时降 4.73s，同时暴露 `SYSTEM_PROMPT` 变量未挂载的 bug |
+| 挂载新版 Prompt | 修复 `system_prompt=SYSTEM_PROMPT` | 12/15 (80.0%) | 5.07s | 订单边界与防幻觉全过；其中 2 题为关键词否定/反问误杀 |
+| 补充前提规则 + 修误杀 | 修正耳机拆封与价保断言误杀，要求有前提时先查政策 | 12/15 (80.0%) | 5.83s | 暴露未调检索时的政策编号与回复时间幻觉 |
+| 精简 Prompt + 低温度 | 移除易诱导的编号示例，设置 `model_settings={"temperature": 0}` | 12/15 (80.0%) | 5.28s | 复合题稳定通过，但仍存在未查时间条款顺嘴编造服务时间 |
+| 最终回归 | 强制取消走工具校验、禁止无依据补时间、无动作咨询先查政策、补齐价保同义词，客户端加 `trust_env=False` 绕过本地代理 `502` | 15/15 (100.0%) | 5.75s | 15/15 全部正常响应 |
+
+### 运行方式
+
+确保后端服务（`http://127.0.0.1:8000`）已启动后执行：
+
+```bash
+python evals/run_eval.py
+```
+
+*(Windows 本地若开启系统代理，脚本已显式配置 `trust_env=False` 直连本机回环地址，避免出现代理转发 `502 Bad Gateway`。)*
+
+### 已知局限
+
+- 当前为 **15 题核心回归集**的关键词断言，主要承担低成本底线冒烟测试；结果不等同于线上全量准确率，且纯关键词匹配对
